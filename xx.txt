@@ -1,0 +1,321 @@
+pipeline {
+    agent any
+    environment {
+        HOME = '.'
+        BASE_PATH = './Shijibox_package'
+        SAR_PACKAGE = "${BASE_PATH}/sarpackage/$Version"
+        PARENT_IFC_CLIENT_PACKAGE = "${BASE_PATH}/ParentIFC_Client_Package/$Version"
+        PARENT_IFC_SAR_PACKAGE = "${BASE_PATH}/ParentIFC_Client_SarPackage/$Version"
+        PROJECT_NAME = "Parent_IFC_Client_Package"
+    }
+
+    parameters {
+        string(
+            name: 'Version',
+            defaultValue: '4.2.98',
+            description: 'Sets the version of the final artifact.',
+            trim: true
+        )
+        string(
+            name: 'Branch',
+            defaultValue: 'release/product-4.2.98',
+            description: 'Branch to checkout',
+            trim: true
+        )
+        choice(
+            name: 'Java Version',
+            choices: ['8', '11', '17'],
+            description: 'Sets which Java version to be used when building the java artifacts.'
+        )
+        booleanParam(
+            name: 'Static Analysis',
+            defaultValue: true,
+            description: 'Flag to control execution of SonarQube, Trufflehog, OWASP Dependency Check stages.'
+        )
+    }
+
+    stages {
+        // Cleanup the workspace
+        stage('Cleanup & Prepare the workspace') {
+            agent {
+                docker {
+                    image 'alpine:3.20.3'
+                    reuseNode true
+                }
+            }
+            steps {
+                cleanWs(
+                    deleteDirs: true,
+                    disableDeferredWipeout: true
+                )
+                // line 1: this is the old $clientPackage
+                // line 2: this is the old $IfcDeployPath
+                sh '''
+                    mkdir -p $SAR_PACKAGE
+                    mkdir -p $PARENT_IFC_CLIENT_PACKAGE
+                    mkdir -p $PARENT_IFC_SAR_PACKAGE
+                '''
+            }
+        }
+        // Checkout both ifc-client and resources repos
+        stage('Git Checkout') {
+            agent {
+                docker {
+                    image 'alpine:3.20.3'
+                    reuseNode true
+                }
+            }
+            steps {
+                dir('./ifc-client') {
+                    git branch: '$Branch',
+                        credentialsId: 'BitBucketSSHPrivateKey',
+                        url: 'ssh://git@bitbucket.shijidev.com:7999/box/ifc-client.git'
+                }
+                dir('./resources') {
+                    git branch: 'master',
+                        credentialsId: 'BitBucketSSHPrivateKey',
+                        url: 'ssh://git@bitbucket.shijidev.com:7999/box/resources.git'
+                }
+            }
+        }
+        stage('Trufflehog Scan') {
+            when {
+                expression { return params."Static Analysis" }
+            }
+            agent {
+                docker {
+                    image 'trufflesecurity/trufflehog:latest'
+                    args "--name=${PROJECT_NAME}_trufflehog_stage --entrypoint ''"
+                }
+            }
+            steps {
+                sh '''trufflehog filesystem ./ --no-update --json'''
+            }
+        }
+        stage('Unzip FAUS package') {
+            agent {
+                docker {
+                    image 'busybox:latest'
+                    reuseNode true
+                }
+            }
+            steps {
+                dir('./resources/Jenkins') {
+                    sh 'unzip sar1.0.zip'
+                }
+            }
+        }
+        stage('Apply New Version String') {
+            agent {
+                docker {
+                    image 'alpine:3.20.3'
+                    args '-u root'
+                    reuseNode true
+                }
+            }
+            steps {
+                dir('./ifc-client/ifc-client') {
+                    sh '''
+                        sed -i "s/<ifc.version>.*</<ifc.version>$Version</g" pom.xml
+                    '''
+                    sh '''
+                        ls -l
+                        chmod 777 ./ifc-client-core/src/META-INF/MANIFEST.MF
+                        cat ./ifc-client-core/src/META-INF/MANIFEST.MF
+                        sed -i "s/Manifest-Version.*/Manifest-Version: $Version\r/g" ./ifc-client-core/src/META-INF/MANIFEST.MF
+                    '''
+                    sh '''
+                        chmod 777 ./ifc-protocol/src/META-INF/MANIFEST.MF
+                        cat ./ifc-protocol/src/META-INF/MANIFEST.MF
+                        sed -i "s/Manifest-Version.*/Manifest-Version: $Version\r/g" ./ifc-protocol/src/META-INF/MANIFEST.MF
+                    '''
+                    sh '''
+                        chmod 777 ./ifc-client-maintenance/src/META-INF/MANIFEST.MF
+                        cat ./ifc-client-maintenance/src/META-INF/MANIFEST.MF
+                        sed -i "s/Manifest-Version.*/Manifest-Version: $Version\r/g" ./ifc-client-maintenance/src/META-INF/MANIFEST.MF
+                    '''
+                }
+            }
+        }
+        stage('Build Java Packages') {
+            agent {
+                docker {
+                    image "maven:3.9.9-amazoncorretto-${params['Java Version']}"
+                    reuseNode true
+                }
+            }
+            steps {
+                echo 'Maven Clean & Install'
+                dir('./ifc-client/ifc-client') {
+                    sh 'mvn clean install'
+                }
+                echo 'SAR the built JARs'
+                dir('./resources/Jenkins/sar1.0') {
+                    sh '''
+                        IFC_CLIENT_PACKAGES_PATH="../../../ifc-client/ifc-client"
+                        SAR_PACKAGE_PATH="../../../$SAR_PACKAGE"
+                        java -jar faus.jar sar $IFC_CLIENT_PACKAGES_PATH/ifc-protocol/target/ifc-protocol-$Version.jar $SAR_PACKAGE_PATH/ifc-protocol-$Version.sar
+                        java -jar faus.jar sar $IFC_CLIENT_PACKAGES_PATH/ifc-common-tool/target/ifc-common-tool-$Version.jar $SAR_PACKAGE_PATH/ifc-common-tool-$Version.sar
+                    '''
+                }
+                dir('.') {
+                    sh '''
+                        IFC_CLIENT_PACKAGES_PATH="./ifc-client/ifc-client"
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-client-core/target/ifc-client-core-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-client-core-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-client-maintenance/target/ifc-client-maintenance-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-client-maintenance-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-pms-object/target/ifc-pms-object-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-pms-object-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-htng/target/ifc-htng-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-htng-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-protocol/target/ifc-protocol-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-protocol-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-protocol-expand-bh/target/ifc-protocol-expand-bh-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-protocol-expand-bh-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-common/target/ifc-common-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-common-$Version.jar
+                        cp $IFC_CLIENT_PACKAGES_PATH/ifc-common-tool/target/ifc-common-tool-$Version.jar $PARENT_IFC_CLIENT_PACKAGE/ifc-common-tool-$Version.jar
+                    '''
+                }
+            }
+        }
+        stage('OWASP Dependency-Check Vulnerabilities') {
+            agent any
+            when {
+                expression { return params."Static Analysis" }
+            }
+            steps {
+                dependencyCheck(
+                    additionalArguments: "--format 'ALL' --prettyPrint",
+                    odcInstallation: 'OWASP Dependency-Check Vulnerabilities',
+                    nvdCredentialsId: 'APIKeyNVD'
+                )
+                dependencyCheckPublisher(
+                    pattern: 'dependency-check-report.xml'
+                )
+            }
+        }
+        stage('SonarQube analysis') {
+            when {
+                expression { return params."Static Analysis" }
+            }
+            agent {
+                docker {
+                    image "maven:3.9.9-amazoncorretto-17"
+                    reuseNode true
+                }
+            }
+            steps {
+                withSonarQubeEnv('Sonar') {
+                    dir('./ifc-client/ifc-client') {
+                        sh '''
+                            mvn org.sonarsource.scanner.maven:sonar-maven-plugin:3.11.0.3922:sonar \
+                                -Dsonar.projectName=IFC-Client \
+                                -Dsonar.projectKey=BOX_ifc-client_f5f81d3e-c05d-45bd-9885-5f3fbffe887e -X
+                        '''
+                    }
+                }
+            }
+        }
+        stage('Build Web App Frontend') {
+            agent {
+                docker {
+                    image 'node:10.17.0'
+                    // args '-u root'
+                    reuseNode true
+                }
+            }
+            steps {
+                // Build the web app frontend
+                dir('./ifc-client/ifc-client/ifc-box-web') {
+                    sh 'npm install'
+                    sh 'npm run build:production --scripts-prepend-node-path=auto'
+                }
+                dir('./ifc-client/ifc-client/ifc-box-web-next') {
+                    sh 'npm install'
+                    sh 'npm run build --scripts-prepend-node-path=auto'
+                }
+                // Cleanup target directory and copy
+                dir('./ifc-client/ifc-client/ifc-client-maintenance/web-app/') {
+                    sh 'rm -rf ./BoxWeb/static'
+                    sh 'rm -rf ./BoxWeb/BoxWeb_v2/*'
+                }
+                // Copy the built frontend code
+                dir('./ifc-client/ifc-client/ifc-box-web') {
+                    sh 'cp -r ./dist/* ../ifc-client-maintenance/web-app/BoxWeb'
+                }
+                dir('./ifc-client/ifc-client/ifc-box-web-next') {
+                    sh 'cp -r ./dist/* ../ifc-client-maintenance/web-app/BoxWeb/BoxWeb_v2'
+                }
+            }
+        }
+        stage('Create SAR Package') {
+            agent {
+                docker {
+                    image 'maven:3.9.9-amazoncorretto-8'
+                    reuseNode true
+                }
+            }
+            steps {
+                dir('./resources/Jenkins/sar1.0') {
+                    sh '''
+                        java -jar faus.jar sar_v1 ../../../$PARENT_IFC_CLIENT_PACKAGE ../../../$PARENT_IFC_SAR_PACKAGE
+                    '''
+                }
+            }
+        }
+        stage('Prepare IFC-Client-Maintenance Web App') {
+            agent {
+                docker {
+                    image 'alpine:3.20.3'
+                    args '-u root'
+                    reuseNode true
+                }
+            }
+            steps {
+                sh 'apk add zip'
+                dir('./ifc-client/ifc-client/ifc-client-maintenance/web-app') {
+                    sh '''
+                        chmod 777 ./BoxWeb/META-INF/MANIFEST.MF
+                        cat ./BoxWeb/META-INF/MANIFEST.MF
+                        sed -i "s/Manifest-Version.*/Manifest-Version: $Version\r/g" ./BoxWeb/META-INF/MANIFEST.MF
+                        zip -r BoxWeb$Version.zip BoxWeb/
+                    '''
+                }
+                dir('.') {
+                    sh '''
+                        cp ./ifc-client/ifc-client/ifc-client-maintenance/web-app/BoxWeb$Version.zip $PARENT_IFC_CLIENT_PACKAGE
+                        cp ./ifc-client/ifc-client/ifc-client-maintenance/web-app/BoxWeb$Version.zip $PARENT_IFC_SAR_PACKAGE
+                    '''
+                }
+            }
+        }
+        stage('Prepare TAR Artifacts') {
+            agent {
+                docker {
+                    image 'alpine:3.20.3'
+                    reuseNode true
+                }
+            }
+            steps {
+                dir('./Shijibox_package/ParentIFC_Client_Package') {
+                    sh 'tar zcvf $Version.tar.gz $Version/'
+                }
+                dir('./Shijibox_package/ParentIFC_Client_SarPackage') {
+                    sh 'tar zcvf $Version.tar.gz $Version/'
+                }
+            }
+        }
+        stage('Upload Artifact to S3 Bucket') {
+            agent {
+                docker {
+                    image 'amazon/aws-cli:2.17.64'
+                    args "--entrypoint=''"
+                    reuseNode true
+                }
+            }
+            steps {
+                dir('./Shijibox_package/ParentIFC_Client_Package') {
+                    sh 'aws s3 cp $Version.tar.gz s3://hotelifc-global-prod-jenkins-artifacts/parentifcclient/package/$Version.tar.gz'
+                }
+                dir('./Shijibox_package/ParentIFC_Client_SarPackage') {
+                    sh 'aws s3 cp $Version.tar.gz s3://hotelifc-global-prod-jenkins-artifacts/parentifcclient/sarpackage/$Version.tar.gz'
+                }
+            }
+        }
+    }
+}
