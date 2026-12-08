@@ -5,27 +5,28 @@ handle_error() {
 }
 
 
-# Build and deploy BoxWeb
-cd $client_path/ifc-box-web
-source "/root/.nvm/nvm.sh"
-nvm use 10.24.1 || { echo "❌ Failed to switch Node version"; exit 1; }
-npm install --unsafe-perm
-# For this project, downgrade Sass separately (crucial).
-npm uninstall sass
-npm install sass@1.32.13 --save-dev --force
-# ifc-box-web Check the exit code after the build
-# ifc-box-web If you encounter issues building packages for version 3.3.x.x, please refer to BOX-20955; modifications to the frontend code are required.
-npm run build:production --scripts-prepend-node-path=auto || { echo "❌ ifc-box-web build failed"; exit 1; }
 
-package_path="$client_path/ifc-box-web/dist"
-package_to_path="$web_app_path/BoxWeb"
-# Check if the dist artifacts exist
-if [ ! -d "$package_path/static" ] || [ ! -f "$package_path/index.html" ]; then
-    echo "❌ The ifc-box-web product is incomplete."; exit 1;
-fi
-if [ -d "$package_to_path/static" ]; then
-    rm -rf $package_to_path/static
-fi
-mv $package_path/static $package_to_path || handle_error 1 "File move"
+    # Build and deploy BoxWeb
+    cd $client_path/ifc-box-web
+    source "/root/.nvm/nvm.sh"
+    nvm use 10.24.1 || { echo "❌ Failed to switch Node version"; exit 1; }
+    npm install --unsafe-perm
+    # For this project, downgrade Sass separately (crucial).
+    npm uninstall sass
+    npm install sass@1.32.13 --save-dev --force
+    # ifc-box-web Check the exit code after the build
+    # ifc-box-web If you encounter issues building packages for version 3.3.x.x, please refer to BOX-20955; modifications to the frontend code are required.
+    npm run build:production --scripts-prepend-node-path=auto || { echo "❌ ifc-box-web build failed"; exit 1; }
 
-\cp $package_path/index.html $package_to_path || handle_error 3 "File move"
+    package_path="$client_path/ifc-box-web/dist"
+    package_to_path="$web_app_path/BoxWeb"
+    # Check if the dist artifacts exist
+    if [ ! -d "$package_path/static" ] || [ ! -f "$package_path/index.html" ]; then
+        echo "❌ The ifc-box-web product is incomplete."; exit 1;
+    fi
+    if [ -d "$package_to_path/static" ]; then
+        rm -rf $package_to_path/static
+    fi
+    mv $package_path/static $package_to_path || handle_error 1 "File move"
+
+    \cp $package_path/index.html $package_to_path || handle_error 3 "File move"
