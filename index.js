@@ -148,4 +148,5 @@ app.get('/jira-api', function (req, res) {
 
 app.listen(5200, () => {
   console.log("Express server initialized");
+  console.log("Server Address: http://localhost:5200");
 });
