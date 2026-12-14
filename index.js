@@ -2,6 +2,7 @@ import express from "express";
 import speakeasy from "speakeasy";
 import crypto from "crypto";
 import bodyParser from "body-parser";
+import axios from "axios";
 import { Buffer } from "node:buffer";
 const app = express();
 
@@ -127,6 +128,23 @@ app.post("/decryptAes", (req, res) => {
     result,
   });
 });
+
+app.get('/jira-api', function (req, res) {
+  const delimiter = '%7C'
+  let jqlQuery = encodeURIComponent(req.query.jqlQuery)
+  jqlQuery = jqlQuery.replace(/%20/g, '+').replace(/\(/g, '%28').replace(/\)/g, '%29')
+  axios.create({
+    timeout: 30000,
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+      'Cookie': req.query.cookie.replace(/ /g, '')
+    }
+  }).get(`https://jira.shijidev.com/sr/jira.issueviews:searchrequest-csv-current-fields/temp/SearchRequest.csv?delimiter=${delimiter}&jqlQuery=${jqlQuery}`).then(response => {
+    res.send(response.data)
+  }).catch(error => {
+    res.send(error)
+  })
+})
 
 app.listen(5200, () => {
   console.log("Express server initialized");
